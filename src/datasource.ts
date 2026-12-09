@@ -10,7 +10,7 @@ import {
 import { DataSourceWithBackend, getTemplateSrv } from '@grafana/runtime';
 import { lastValueFrom } from 'rxjs';
 import { ScopeDBOptions, ScopeDBQuery, DEFAULT_QUERY } from './types';
-import type { CatalogColumn, CatalogItem, CatalogPage } from './catalog/types';
+import type { CatalogColumn, CatalogItem, CatalogListResponse } from './catalog/types';
 import { interpolateVariables } from './query/variables';
 
 export class DataSource extends DataSourceWithBackend<ScopeDBQuery, ScopeDBOptions> {
@@ -64,19 +64,8 @@ export class DataSource extends DataSourceWithBackend<ScopeDBQuery, ScopeDBOptio
   }
 
   async catalog(path: 'databases' | 'schemas' | 'tables', params: Record<string, string> = {}): Promise<CatalogItem[]> {
-    const items: CatalogItem[] = [];
-    const seen = new Set<string>();
-    let pageToken = '';
-    do {
-      const page = await this.getResource<CatalogPage>(path, { ...params, pageToken });
-      items.push(...page.items);
-      pageToken = page.next_page_token ?? '';
-      if (pageToken && (seen.has(pageToken) || items.length >= 10000)) {
-        throw new Error('Catalog has too many entries or repeated pages; use a fully qualified table name in ScopeQL');
-      }
-      seen.add(pageToken);
-    } while (pageToken);
-    return items;
+    const response = await this.getResource<CatalogListResponse>(path, params);
+    return response.items;
   }
   async columns(database: string, schema: string, table: string): Promise<CatalogColumn[]> {
     return (await this.getResource<{ columns: CatalogColumn[] }>('columns', { database, schema, table })).columns;

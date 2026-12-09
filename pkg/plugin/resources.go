@@ -16,6 +16,17 @@ func (d *Datasource) CallResource(ctx context.Context, req *backend.CallResource
 	return httpadapter.New(http.HandlerFunc(d.handleResource)).CallResource(ctx, req, sender)
 }
 
+type catalogItem struct {
+	Name    string  `json:"name"`
+	Comment *string `json:"comment,omitempty"`
+}
+
+type catalogColumn struct {
+	Name     string           `json:"name"`
+	DataType scopedb.DataType `json:"data_type"`
+	Comment  *string          `json:"comment,omitempty"`
+}
+
 func (d *Datasource) handleResource(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -57,20 +68,61 @@ func (d *Datasource) handleResource(w http.ResponseWriter, r *http.Request) {
 		fail(400, "table is required")
 		return
 	}
-	options := scopedb.CatalogListOptions{PageSize: 500, PageToken: params.Get("pageToken")}
 	var result any
 	var err error
 	switch path {
 	case "databases":
-		result, err = d.client.ListDatabases(ctx, options)
+		var snap scopedb.CatalogSnapshot[*scopedb.CatalogDocument]
+		snap, err = d.client.Catalog().Get(ctx)
+		if err == nil {
+			items := make([]catalogItem, 0)
+			if snap.Definition != nil {
+				items = make([]catalogItem, 0, len(snap.Definition.Databases))
+				for _, db := range snap.Definition.Databases {
+					items = append(items, catalogItem{Name: db.Name, Comment: db.Comment})
+				}
+			}
+			result = map[string]any{"items": items}
+		}
 	case "schemas":
-		result, err = d.client.ListSchemas(ctx, database, options)
+		var snap scopedb.CatalogSnapshot[*scopedb.CatalogDatabase]
+		snap, err = d.client.Catalog().Database(database).Get(ctx)
+		if err == nil {
+			items := make([]catalogItem, 0)
+			if snap.Definition != nil {
+				items = make([]catalogItem, 0, len(snap.Definition.Schemas))
+				for _, sc := range snap.Definition.Schemas {
+					items = append(items, catalogItem{Name: sc.Name, Comment: sc.Comment})
+				}
+			}
+			result = map[string]any{"items": items}
+		}
 	case "tables":
-		result, err = d.client.ListTables(ctx, database, schema, options)
+		var snap scopedb.CatalogSnapshot[*scopedb.CatalogSchema]
+		snap, err = d.client.Catalog().Schema(database, schema).Get(ctx)
+		if err == nil {
+			items := make([]catalogItem, 0)
+			if snap.Definition != nil {
+				items = make([]catalogItem, 0, len(snap.Definition.Tables))
+				for _, tbl := range snap.Definition.Tables {
+					items = append(items, catalogItem{Name: tbl.Name, Comment: tbl.Comment})
+				}
+			}
+			result = map[string]any{"items": items}
+		}
 	case "columns":
-		var resource scopedb.TableResource
-		resource, err = d.client.FetchTable(ctx, database, schema, table)
-		result = map[string]any{"columns": resource.Columns}
+		var snap scopedb.CatalogSnapshot[*scopedb.CatalogTable]
+		snap, err = d.client.Catalog().Table(database, schema, table).Get(ctx)
+		if err == nil {
+			cols := make([]catalogColumn, 0)
+			if snap.Definition != nil {
+				cols = make([]catalogColumn, 0, len(snap.Definition.Columns))
+				for _, col := range snap.Definition.Columns {
+					cols = append(cols, catalogColumn{Name: col.Name, DataType: col.DataType, Comment: col.Comment})
+				}
+			}
+			result = map[string]any{"columns": cols}
+		}
 	default:
 		fail(404, "Unknown catalog resource")
 		return

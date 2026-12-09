@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/httpclient"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/instancemgmt"
@@ -103,13 +102,9 @@ func (d *Datasource) Dispose() {
 	}
 }
 
-func (d *Datasource) execute(parent context.Context, text string) (result *scopedb.ResultSet, err error) {
-	return d.executeStatement(parent, text, uuid.New())
-}
-
-func (d *Datasource) executeStatement(parent context.Context, text string, id uuid.UUID) (result *scopedb.ResultSet, err error) {
+func (d *Datasource) execute(parent context.Context, text string) (result *scopedb.ResultSet, statementID string, err error) {
 	if d.configErr != nil {
-		return nil, d.configErr
+		return nil, "", d.configErr
 	}
 	ctx, cancel := context.WithTimeout(parent, d.timeout)
 	defer cancel()
@@ -117,42 +112,36 @@ func (d *Datasource) executeStatement(parent context.Context, text string, id uu
 	case d.slots <- struct{}{}:
 		defer func() { <-d.slots }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	}
 	ctx = httpclient.WithResponseLimit(ctx, 16<<20)
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	statement := d.client.Statement(text)
-	statement.ID = &id
-	statement.ExecTimeout = fmt.Sprintf("PT%dS", max(1, int(d.timeout.Seconds())))
-	// Retain our ID even if submission times out after reaching the server.
-	handle := d.client.StatementHandle(id)
+	statement.MaxElapsed = d.timeout
+	handle, err := statement.Submit(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	statementID = handle.ID()
 	defer func() {
 		if err == nil {
 			return
 		}
-		var api *scopedb.Error
-		if handle.LastStatus() == nil && errors.As(err, &api) && (api.HTTPStatus == 400 || api.HTTPStatus == 401 || api.HTTPStatus == 403 || api.HTTPStatus == 404) {
-			return // A rejected submission has no running server job to cancel.
-		}
-		if status := handle.LastStatus(); status != nil && status.Terminated() {
+		if snapshot := handle.Snapshot(); snapshot != nil && snapshot.Status.Terminated() {
 			return
 		}
 		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
 		defer stop()
 		outcome, cancelErr := handle.Cancel(cleanup)
-		if cancelErr != nil || !outcome.Status.Terminated() {
+		if cancelErr != nil || outcome == nil || !outcome.Status.Terminated() {
 			err = fmt.Errorf("%w; server cancellation could not be confirmed", err)
 		}
 	}()
-	submitted, err := statement.Submit(ctx)
-	if err != nil {
-		return nil, err
-	}
-	handle = submitted
 	// SDK Wait performs bounded backoff Status polling and propagates terminal failures.
-	return handle.Wait(ctx)
+	result, err = handle.Wait(ctx)
+	return result, statementID, err
 }
 
 func (d *Datasource) safeError(err error) string {
@@ -222,10 +211,13 @@ func (d *Datasource) query(ctx context.Context, q backend.DataQuery) backend.Dat
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
 	started := time.Now()
-	id := uuid.New()
-	rs, err := d.executeStatement(ctx, expanded, id)
+	rs, queryID, err := d.execute(ctx, expanded)
 	if err != nil {
-		return backend.ErrDataResponse(errorStatus(err), d.safeError(err)+" (query "+id.String()+")")
+		msg := d.safeError(err)
+		if queryID != "" {
+			msg += " (query " + queryID + ")"
+		}
+		return backend.ErrDataResponse(errorStatus(err), msg)
 	}
 	frame, err := toFrame(q.RefID, rs)
 	if err != nil {
@@ -243,7 +235,7 @@ func (d *Datasource) query(ctx context.Context, q backend.DataQuery) backend.Dat
 	}
 	for _, f := range frames {
 		f.Meta.ExecutedQueryString = expanded
-		f.Meta.Custom = map[string]any{"queryId": id.String(), "durationMs": time.Since(started).Milliseconds(), "rows": rs.TotalRows, "intervalMs": queryInterval(q).Milliseconds()}
+		f.Meta.Custom = map[string]any{"queryId": queryID, "durationMs": time.Since(started).Milliseconds(), "rows": rs.TotalRows, "intervalMs": queryInterval(q).Milliseconds()}
 	}
 	return backend.DataResponse{Frames: frames}
 }
@@ -257,7 +249,7 @@ func errorStatus(err error) backend.Status {
 	}
 	var api *scopedb.Error
 	if errors.As(err, &api) {
-		if api.StatementDetails != nil && (api.StatementDetails.Code == scopedb.StatementErrorCodeExecutionTimeout || api.StatementDetails.Code == scopedb.StatementErrorCodePendingTimeout) {
+		if api.StatementDetails != nil && api.StatementDetails.Code == scopedb.StatementErrorCodeTimeout {
 			return backend.StatusTimeout
 		}
 		if api.HTTPStatus >= 400 && api.HTTPStatus <= 599 {
@@ -271,7 +263,7 @@ func errorStatus(err error) backend.Status {
 }
 
 func (d *Datasource) CheckHealth(ctx context.Context, _ *backend.CheckHealthRequest) (*backend.CheckHealthResult, error) {
-	result, err := d.execute(ctx, "SELECT 1 AS ok")
+	result, _, err := d.execute(ctx, "SELECT 1 AS ok")
 	if err == nil {
 		var rows [][]*string
 		rows, err = result.RawRows()
