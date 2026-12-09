@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/grafana/grafana-plugin-sdk-go v0.296.5
 	github.com/klauspost/compress v1.20.0
-	github.com/scopedb/goscopedb v0.10.0
+	github.com/scopedb/goscopedb v0.11.0
 	github.com/stretchr/testify v1.12.1
 )
 
