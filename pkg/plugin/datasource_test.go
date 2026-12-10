@@ -43,8 +43,9 @@ func TestFrameTypesAndNulls(t *testing.T) {
 		require.Equal(t, "Bearer test-secret", r.Header.Get("Authorization"))
 		fmt.Fprint(w, envelope("finished", `,"result_set":{"metadata":{"fields":[{"name":"time","data_type":"timestamp"},{"name":"n","data_type":"int"},{"name":"active","data_type":"boolean"},{"name":"big","data_type":"uint"},{"name":"obj","data_type":"object"},{"name":"ratio","data_type":"float"}],"num_rows":2},"format":"json","rows":[["2026-09-28T08:00:00+08:00","2","true","18446744073709551615","{\"a\":1}","1.5"],[null,null,null,null,null,null]]}`))
 	})
-	rs, err := ds.execute(context.Background(), "test query")
+	rs, queryID, err := ds.execute(context.Background(), "test query")
 	require.NoError(t, err)
+	require.Equal(t, testID, queryID)
 	f, err := toFrame("A", rs)
 	require.NoError(t, err)
 	require.Equal(t, "A", f.RefID)
@@ -58,17 +59,24 @@ func TestFrameTypesAndNulls(t *testing.T) {
 }
 
 func TestResultValidation(t *testing.T) {
+	limitRows := "[" + strings.Repeat("[],", 10000) + "[]]"
 	for _, tc := range []struct{ name, extra, want string }{
 		{"empty", `,"result_set":{"metadata":{"fields":[{"name":"n","data_type":"int"}],"num_rows":0},"format":"json","rows":[]}`, ""},
-		{"width", `,"result_set":{"metadata":{"fields":[{"name":"n","data_type":"int"}],"num_rows":1},"format":"json","rows":[[]]}`, "column count"},
-		{"count", `,"result_set":{"metadata":{"fields":[],"num_rows":1},"format":"json","rows":[]}`, "row count"},
-		{"limit", `,"result_set":{"metadata":{"fields":[],"num_rows":10001},"format":"json","rows":[]}`, "10,000"},
+		{"width", `,"result_set":{"metadata":{"fields":[{"name":"n","data_type":"int"}],"num_rows":1},"format":"json","rows":[[]]}`, "schema length"},
+		{"count", `,"result_set":{"metadata":{"fields":[],"num_rows":1},"format":"json","rows":[]}`, "row"},
+		{"limit", `,"result_set":{"metadata":{"fields":[],"num_rows":10001},"format":"json","rows":` + limitRows + `}`, "10,000"},
 		{"bad type", `,"result_set":{"metadata":{"fields":[{"name":"n","data_type":"int"}],"num_rows":1},"format":"json","rows":[["oops"]]}`, "invalid int"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ds := testDS(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, envelope("finished", tc.extra)) })
-			rs, err := ds.execute(context.Background(), "test")
-			require.NoError(t, err)
+			rs, _, err := ds.execute(context.Background(), "test")
+			if err != nil {
+				if tc.want == "" {
+					require.NoError(t, err)
+				}
+				require.ErrorContains(t, err, tc.want)
+				return
+			}
 			f, err := toFrame("A", rs)
 			if tc.want == "" {
 				require.NoError(t, err)
@@ -92,10 +100,10 @@ func TestLifecycle(t *testing.T) {
 					require.NoError(t, r.Context().Err(), "cleanup must use a fresh context")
 					if mode == "cancel-failed" {
 						w.WriteHeader(500)
-						fmt.Fprint(w, `{"message":"failed cleanup"}`)
+						fmt.Fprint(w, `{"error":{"code":"internal_server_error","message":"failed cleanup"}}`)
 						return
 					}
-					fmt.Fprint(w, envelope("cancelled", `,"message":"cancelled"`))
+					fmt.Fprintf(w, `{"statement_id":%q,"status":"cancelled"}`, testID)
 					return
 				}
 				if r.Method == "POST" {
@@ -104,8 +112,9 @@ func TestLifecycle(t *testing.T) {
 					defer decoder.Close()
 					var body map[string]any
 					require.NoError(t, json.NewDecoder(decoder).Decode(&body))
-					require.NotEmpty(t, body["statement_id"])
-					require.Equal(t, "PT1S", body["exec_timeout"])
+					require.Nil(t, body["statement_id"])
+					require.Nil(t, body["exec_timeout"])
+					require.InDelta(t, 0.08, body["timeout_seconds"], 1e-6)
 					if mode == "lost-submit" {
 						<-r.Context().Done()
 						return
@@ -118,9 +127,9 @@ func TestLifecycle(t *testing.T) {
 				case "success":
 					fmt.Fprint(w, envelope("finished", `,"result_set":{"metadata":{"fields":[{"name":"ok","data_type":"int"}],"num_rows":1},"format":"json","rows":[["1"]]}`))
 				case "failed":
-					fmt.Fprint(w, envelope("failed", `,"message":"syntax test-secret error"`))
+					fmt.Fprint(w, envelope("failed", `,"error":{"code":"bad_request","message":"syntax test-secret error"}`))
 				case "server-cancelled":
-					fmt.Fprint(w, envelope("cancelled", `,"message":"server cancelled"`))
+					fmt.Fprint(w, envelope("cancelled", ""))
 				default:
 					if mode == "caller-cancel" {
 						cancel()
@@ -129,7 +138,7 @@ func TestLifecycle(t *testing.T) {
 				}
 			})
 			ds.timeout = 80 * time.Millisecond
-			result, err := ds.execute(ctx, "SELECT 1 AS ok")
+			result, _, err := ds.execute(ctx, "SELECT 1 AS ok")
 			switch mode {
 			case "success":
 				require.NoError(t, err)
@@ -139,6 +148,10 @@ func TestLifecycle(t *testing.T) {
 				require.Error(t, err)
 				require.Zero(t, cancels.Load())
 				require.NotContains(t, ds.safeError(err), "test-secret")
+			case "lost-submit":
+				require.Error(t, err)
+				require.Zero(t, cancels.Load())
+				require.ErrorIs(t, err, context.DeadlineExceeded)
 			default:
 				require.Error(t, err)
 				require.Equal(t, int32(1), cancels.Load())
@@ -169,10 +182,13 @@ func TestErrorsStayOnTheirRefID(t *testing.T) {
 }
 
 func TestHealthGuidesConnectionRecovery(t *testing.T) {
-	for _, status := range []int{401, 403} {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{{401, "unauthorized"}, {403, "forbidden"}} {
 		ds := testDS(t, func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(status)
-			fmt.Fprint(w, `{"message":"test-secret rejected"}`)
+			w.WriteHeader(tc.status)
+			fmt.Fprintf(w, `{"error":{"code":%q,"message":"test-secret rejected"}}`, tc.code)
 		})
 		result, err := ds.CheckHealth(context.Background(), nil)
 		require.NoError(t, err)
@@ -204,15 +220,33 @@ func TestHealthGuidesConnectionRecovery(t *testing.T) {
 func TestCatalogRoutesAndErrors(t *testing.T) {
 	ds := testDS(t, func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "Bearer test-secret", r.Header.Get("Authorization"))
-		require.Equal(t, "500", r.URL.Query().Get("page_size"))
-		require.Equal(t, "cursor", r.URL.Query().Get("page_token"))
-		fmt.Fprint(w, `{"items":[{"name":"analytics","comment":null}],"next_page_token":"next"}`)
+		w.Header().Set("ETag", `"v1"`)
+		switch r.URL.Path {
+		case "/v1/catalog":
+			fmt.Fprint(w, `{"databases":[{"name":"analytics","comment":null,"schemas":[]}]}`)
+		case "/v1/catalog/databases/analytics":
+			fmt.Fprint(w, `{"name":"analytics","schemas":[{"name":"public","tables":[]}]}`)
+		case "/v1/catalog/databases/analytics/schemas/public":
+			fmt.Fprint(w, `{"name":"public","tables":[{"name":"events","columns":[]}]}`)
+		case "/v1/catalog/databases/analytics/schemas/public/tables/events":
+			fmt.Fprint(w, `{"name":"events","columns":[{"name":"ts","data_type":"timestamp"}]}`)
+		default:
+			w.WriteHeader(404)
+		}
 	})
-	recorder := httptest.NewRecorder()
-	ds.handleResource(recorder, httptest.NewRequest("GET", "/databases?pageToken=cursor", nil))
-	require.Equal(t, 200, recorder.Code)
-	require.Contains(t, recorder.Body.String(), "analytics")
-	require.Contains(t, recorder.Body.String(), "next")
+	for _, tc := range []struct {
+		req, want string
+	}{
+		{"/databases", `"analytics"`},
+		{"/schemas?database=analytics", `"public"`},
+		{"/tables?database=analytics&schema=public", `"events"`},
+		{"/columns?database=analytics&schema=public&table=events", `"timestamp"`},
+	} {
+		recorder := httptest.NewRecorder()
+		ds.handleResource(recorder, httptest.NewRequest("GET", tc.req, nil))
+		require.Equal(t, 200, recorder.Code, tc.req)
+		require.Contains(t, recorder.Body.String(), tc.want, tc.req)
+	}
 	for _, tc := range []struct {
 		method, path string
 		status       int
@@ -230,9 +264,18 @@ func TestQueueTimeoutDoesNotSubmitOrCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	_, err := ds.execute(ctx, "SELECT 1")
+	_, _, err := ds.execute(ctx, "SELECT 1")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NotContains(t, err.Error(), "cancellation")
+	require.Equal(t, backend.StatusTimeout, errorStatus(err))
+}
+
+func TestStatementTimeoutStatus(t *testing.T) {
+	ds := testDS(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, envelope("failed", `,"error":{"code":"statement_timeout","message":"timed out"}`))
+	})
+	_, _, err := ds.execute(context.Background(), "SELECT 1")
+	require.Error(t, err)
 	require.Equal(t, backend.StatusTimeout, errorStatus(err))
 }
 

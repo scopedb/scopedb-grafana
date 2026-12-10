@@ -5,9 +5,8 @@ export interface CatalogItem {
 export interface CatalogColumn extends CatalogItem {
   data_type: string;
 }
-export interface CatalogPage {
+export interface CatalogListResponse {
   items: CatalogItem[];
-  next_page_token?: string;
 }
 export interface TableSelection {
   database: string;
